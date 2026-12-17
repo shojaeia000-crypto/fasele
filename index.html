@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>متر دوربینی</title>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;700;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#10232b;--ink:#f2f7f5;--tape:#ffd23f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:Vazirmatn,Tahoma,sans-serif;text-align:center;padding:12px}
+h1{margin:4px 0 8px;font-size:1.3rem;color:var(--tape)}
+#stage{position:relative;max-width:640px;margin:auto;direction:ltr}
+video,canvas{width:100%;display:block;border-radius:10px}
+canvas{position:absolute;inset:0;height:100%}
+#status{min-height:1.8em;margin:10px 0}
+#result{font-size:2.6rem;font-weight:900;color:var(--tape);min-height:1.2em}
+#list{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:8px 0}
+button,input{font:inherit;border:0;border-radius:8px;padding:10px 16px}
+button{background:var(--tape);color:#10232b;font-weight:700;cursor:pointer}
+button:disabled{opacity:.5}
+input{width:110px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>متر دوربینی</h1>
+<div id="stage"><video id="video" playsinline muted></video><canvas id="view"></canvas></div>
+<p id="status">برای شروع دکمه را بزنید.</p>
+<div id="result"></div>
+<div id="list"></div>
+<button id="start">روشن کردن دوربین</button>
+<button id="back" hidden>برگشت به دوربین</button>
+<div id="calib" hidden>
+  <p>اگر فاصلهٔ واقعی را می‌دانید، وارد کنید تا دقت بیشتر شود:</p>
+  <input id="real" type="number" step="0.01" min="0.1" placeholder="متر">
+  <button id="save">تنظیم دقت</button>
+</div>
+
+<script type="module">
+import { pipeline, RawImage } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.5';
+
+const $ = id => document.getElementById(id);
+const video = $('video'), view = $('view'), ctx = view.getContext('2d');
+const names = {window:'پنجره', door:'در', cabinet:'کابینت', chandelier:'لوستر', faucet:'شیر آب', sink:'سینک', wall:'دیوار', chair:'صندلی', table:'میز', sofa:'مبل', television:'تلویزیون', refrigerator:'یخچال', lamp:'چراغ', bed:'تخت'};
+const photo = document.createElement('canvas');
+const tiny = document.createElement('canvas'); tiny.width = 32; tiny.height = 24;
+const tctx = tiny.getContext('2d', {willReadFrequently:true});
+
+let detector, depther, marks = [], mode = 'off', busy = false;
+let last, scanned, still = 0, raw = 0, factor = 1;
+try { factor = Number(localStorage.getItem('factor')) || 1; } catch {}
+
+const say = t => $('status').textContent = t;
+const pause = () => new Promise(r => setTimeout(r, 60));
+
+function signature(){
+  tctx.drawImage(video, 0, 0, 32, 24);
+  const d = tctx.getImageData(0, 0, 32, 24).data;
+  return Array.from({length:768}, (_, i) => (d[i*4] + d[i*4+1] + d[i*4+2]) / 3);
+}
+const diff = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
+
+function clearMarks(){
+  marks = []; scanned = null;
+  ctx.clearRect(0, 0, view.width, view.height);
+  $('list').innerHTML = '';
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1280}}});
+    video.srcObject = stream;
+    await video.play();
+  } catch {
+    say('دوربین باز نشد. صفحه باید با https باز شود و اجازهٔ دوربین داده شود.');
+    $('start').disabled = false; return;
+  }
+  try {
+    say('در حال دانلود مدل‌ها (بار اول چند دقیقه طول می‌کشد)...');
+    detector ||= await pipeline('zero-shot-object-detection', 'Xenova/owlvit-base-patch32', {dtype:'q8'});
+    depther ||= await pipeline('depth-estimation', 'Rishabh12j/depth-anything-v2-metric-indoor-small-ONNX', {dtype:'q8'});
+  } catch (e) {
+    say('دانلود مدل ناموفق بود: ' + e.message);
+    $('start').disabled = false; return;
+  }
+  $('start').hidden = true;
+  mode = 'live';
+  say('گوشی را ثابت نگه دارید.');
+  setInterval(watch, 300);
+};
+
+// دوربین ثابت شد: عکس و شناسایی. تکان خورد: از نو.
+function watch(){
+  if (mode !== 'live' || busy) return;
+  const now = signature();
+  if (scanned && diff(now, scanned) > 14) { clearMarks(); still = 0; say('دوربین تکان خورد؛ ثابت نگه دارید.'); }
+  still = last && diff(now, last) < 6 ? still + 1 : 0;
+  last = now;
+  if (!scanned && still >= 3) scan(now);
+}
+
+async function scan(sig){
+  busy = true;
+  photo.width = view.width = video.videoWidth;
+  photo.height = view.height = video.videoHeight;
+  photo.getContext('2d').drawImage(video, 0, 0);
+  say('در حال پیدا کردن اشیا... گوشی را تکان ندهید.');
+  await pause();
+  try {
+    const found = await detector(RawImage.fromCanvas(photo), Object.keys(names), {threshold:0.1, top_k:12});
+    if (diff(signature(), sig) > 14) { say('دوربین تکان خورد؛ دوباره عکس می‌گیرم.'); still = 0; }
+    else {
+      scanned = sig;
+      marks = found.map(f => ({name:names[f.label], box:f.box}));
+      drawMarks();
+      say(marks.length ? 'یک شماره را انتخاب کنید (یا روی هر نقطه بزنید).' : 'چیزی شناسایی نشد؛ روی هر نقطه بزنید.');
+    }
+  } catch (e) { say('خطا در شناسایی: ' + e.message); }
+  busy = false;
+}
+
+function drawMarks(){
+  const r = view.width / 36;
+  marks.forEach((m, i) => {
+    const x = (m.box.xmin + m.box.xmax) / 2, y = (m.box.ymin + m.box.ymax) / 2;
+    ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+    ctx.fillStyle = '#10232b'; ctx.font = `bold ${r*1.2}px Tahoma`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(i + 1, x, y);
+    const b = document.createElement('button');
+    b.textContent = `${i + 1}. ${m.name}`;
+    b.onclick = () => measure(m.box, m.name, i + 1);
+    $('list').append(b);
+  });
+}
+
+view.onclick = e => {
+  if (mode !== 'live' || busy || !scanned) return;
+  const rect = view.getBoundingClientRect();
+  const x = (e.clientX - rect.left) * view.width / rect.width;
+  const y = (e.clientY - rect.top) * view.height / rect.height;
+  const hit = marks.findIndex(m => Math.hypot(x - (m.box.xmin+m.box.xmax)/2, y - (m.box.ymin+m.box.ymax)/2) < view.width/20);
+  if (hit >= 0) return measure(marks[hit].box, marks[hit].name, hit + 1);
+  const s = view.width / 40;
+  measure({xmin:x-s, xmax:x+s, ymin:y-s, ymax:y+s}, 'نقطهٔ انتخابی', '•');
+};
+
+async function measure(box, name, num){
+  if (busy) return;
+  busy = true; mode = 'frozen';
+  video.pause();
+  ctx.drawImage(photo, 0, 0);
+  ctx.strokeStyle = '#ffd23f'; ctx.lineWidth = view.width / 150;
+  ctx.strokeRect(box.xmin, box.ymin, box.xmax - box.xmin, box.ymax - box.ymin);
+  $('list').hidden = true; $('back').hidden = false;
+  say(`در حال تحلیل عکس: ${num} ${name}`);
+  await pause();
+  try {
+    const { predicted_depth: p } = await depther(RawImage.fromCanvas(photo));
+    const [h, w] = p.dims.slice(-2);
+    const at = (v, size, max) => Math.min(max - 1, Math.max(0, Math.round(v * max / size)));
+    const bw = box.xmax - box.xmin, bh = box.ymax - box.ymin, values = [];
+    for (let i = 0; i <= 14; i++) for (let j = 0; j <= 14; j++) {
+      const x = at(box.xmin + bw * (0.3 + 0.4 * i / 14), photo.width, w);
+      const y = at(box.ymin + bh * (0.3 + 0.4 * j / 14), photo.height, h);
+      values.push(p.data[y * w + x]);
+    }
+    raw = values.sort((a, b) => a - b)[values.length >> 1];
+    show();
+    say(`فاصلهٔ تقریبی تا ${name}`);
+    $('calib').hidden = false;
+  } catch (e) { say('خطا در تحلیل: ' + e.message); }
+  busy = false;
+}
+
+const show = () => $('result').textContent = `${(raw * factor).toFixed(2)} متر`;
+
+$('save').onclick = () => {
+  const real = Number($('real').value);
+  if (!(real > 0)) return;
+  factor = real / raw;
+  try { localStorage.setItem('factor', factor); } catch {}
+  show(); say('دقت تنظیم شد.');
+};
+
+$('back').onclick = async () => {
+  if (busy) return;
+  clearMarks();
+  $('result').textContent = ''; $('list').hidden = false;
+  $('back').hidden = $('calib').hidden = true;
+  await video.play();
+  still = 0; mode = 'live';
+  say('گوشی را ثابت نگه دارید.');
+};
+</script>
+</body>
+</html>
